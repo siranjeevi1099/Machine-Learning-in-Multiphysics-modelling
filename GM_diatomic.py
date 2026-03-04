@@ -3,9 +3,28 @@ import numpy as np
 from scipy.special import erf, erfinv
 #from math import erf
 from numpy.linalg import norm
+from mlmm.func_postprocess import add_cluster_ellipses
 from mlmm import VelocityData, plot_learn_curve, n_fold_cv, fileinfo,VelocityDataOmegaData, OmegaData
-
+import pandas as pd
 import matplotlib.pyplot as plt
+from sklearn.mixture import GaussianMixture
+
+# --------------------------------------------------
+# helper utilities for Part A analysis
+# --------------------------------------------------
+
+def load_translational_data(filepath):
+    """Read translational MD file and return Nx6 matrix
+    columns: vx_in, vy_in, vz_in, vx_out, vy_out, vz_out."""
+    raw = np.loadtxt(filepath, skiprows=1)
+    return raw[:, 0:6]
+
+
+def compute_ac_h2(vel6):
+    """Compute accommodation coefficients for H2 using module function."""
+    return func_postprocess.compute_AC_correlation_method(vel6, 'H2', 'y')
+
+# --------------------------------------------------
 
 from datetime import date
 today = date.today().strftime("%b-%d-%Y")
@@ -128,7 +147,7 @@ for x_data_file,y_data_file in zip(x_MD,y_MD):
         v_mp = np.sqrt(2 * kB * wall_temp / mass_kg)
         omega_mp = np.sqrt(2 * kB * wall_temp / I)
     print ('Atomic mass for {} molecule is {:1.4f} \n'.format(gas_name,mass))
-    n_MD = X.shape[0]
+    n_MD = X.shape[0]# number of MD data points, should be the same as Y.shape[0] and raw_tr.shape[0]
     print('Number of MD tr velocity data points: {} \n'.format(n_MD))
     # Implementing Liao Transfer function on perpendicular velocity component
     v_TF,T_in,T_out,theta_in,theta_out=func_postprocess.liao_transform(raw_tr,mass,'y')
@@ -167,11 +186,11 @@ if system_10D:
 
     
     if Liao_Transfer_Function:
-        #omega_bond = np.copy(X2)
         v_tr=np.copy(v_TF[:n_MD,:])
         v_omega = np.copy(X2)
         v_mp = np.sqrt(2 * kB * wall_temp / mass_kg)
         omega_mp = np.sqrt(2 * kB * wall_temp / I)
+        #omega_bond = np.copy(X2)
         #--- Normalazing the translational and rotational velocities
         data_train_10D = np.concatenate((v_tr*conv_v/v_mp,X2*conv_omega/omega_mp),axis=1)
 
@@ -184,133 +203,292 @@ if system_10D:
 print(X.shape)
 print(Y.shape)
 
-# -------- Reduce dataset first (important) ----------
-max_points = 4000
-idx = np.random.choice(data_train_10D.shape[0], max_points, replace=False)
 
-X = data_train_10D[idx]
-y = Y[idx]
 
-print("Training on reduced dataset:", X.shape)
+# --- Build FULL joint dataset: in + out (trans + rot) ---
 
-# -------- Model: Gaussian Process Regression (supervised) ----------
-from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import RBF, WhiteKernel, ConstantKernel as C
-from sklearn.decomposition import PCA
-
-# Use the first output dimension as the supervised target for visualization
-# If you want a different output column, change `target_col` accordingly.
-target_col = 0
-y_target = y[:, target_col]
-
-# Define a kernel and fit GPR
-kernel = C(1.0, (1e-3, 1e3)) * RBF(length_scale=1.0, length_scale_bounds=(1e-2, 1e3)) + WhiteKernel(noise_level=1e-3, noise_level_bounds=(1e-8, 1e1))
-gpr = GaussianProcessRegressor(kernel=kernel, normalize_y=True, random_state=0)
-gpr.fit(X, y_target)
-print("GPR kernel after fit:", gpr.kernel_)
-
-# Evaluate on training data for a quick diagnostic
-y_pred_train, y_std_train = gpr.predict(X, return_std=True)
-mse = np.mean((y_pred_train - y_target) ** 2)
-print("Train MSE (target {}):".format(target_col), mse)
-print("y mean:", np.mean(Y))
-print("y std:", np.std(Y))
-
-# -------- Contour plot (PCA projection of predicted target) ----------
-# Project features to 2D with PCA for visualization
-pca = PCA(n_components=2, random_state=0)
-X_pca = pca.fit_transform(X)
-
-# Create grid in PCA space
-pad = 0.5 * np.std(X_pca, axis=0)
-x_min, x_max = X_pca[:, 0].min() - pad[0], X_pca[:, 0].max() + pad[0]
-y_min, y_max = X_pca[:, 1].min() - pad[1], X_pca[:, 1].max() + pad[1]
-xx, yy = np.meshgrid(np.linspace(x_min, x_max, 200), np.linspace(y_min, y_max, 200))
-grid_pca = np.column_stack([xx.ravel(), yy.ravel()])
-
-# Map grid back to original feature space before predicting
-grid_orig = pca.inverse_transform(grid_pca)
-
-# Predict mean on the grid
-y_mean = gpr.predict(grid_orig)
-y_mean = y_mean.reshape(xx.shape)
-
-# Plot contour of predicted mean and overlay training points colored by true target
-plt.figure(figsize=(8, 6))
-cf = plt.contourf(xx, yy, y_mean, levels=25, cmap='viridis')
-plt.scatter(X_pca[:, 0], X_pca[:, 1], c=y_target, s=8, cmap='plasma', linewidths=0)
-plt.title('GPR predicted target{} (PCA projection)'.format(target_col))
-plt.xlabel('PC1')
-plt.ylabel('PC2')
-plt.colorbar(cf, label='predicted target')
-plt.tight_layout()
-plt.savefig('gpr_contour_target{}.png'.format(target_col), dpi=300)
-plt.close()
-
-# -------- Bayesian Gaussian Mixture: automatic component inference ----------
-from sklearn.mixture import BayesianGaussianMixture
-
-# Fit a BayesianGaussianMixture with a generous upper bound on components
-bgm = BayesianGaussianMixture(
-    n_components=20,
-    weight_concentration_prior_type='dirichlet_process',
-    weight_concentration_prior=1e-2,
-    covariance_type='full',
-    random_state=0,
-    max_iter=500
+Z_full = np.concatenate(
+    (X_tr_in, Y_tr_out, X_rot_in, Y_rot_out),
+    axis=1
 )
-bgm.fit(X)
-weights = bgm.weights_
-effective_components = np.sum(weights > 1e-3)
-labels_bgm = bgm.predict(X)
-print('BayesianGMM effective components (weight>1e-3):', int(effective_components))
-print('BayesianGMM weights (top 10):', np.round(np.sort(weights)[-10:], 4))
 
-# Evaluate BGM density on the same PCA grid (grid_orig computed above)
-logprob_bgm = bgm.score_samples(grid_orig)
-pdf_bgm = np.exp(logprob_bgm).reshape(xx.shape)
+# If using Liao + normalization, apply consistently here
+if Liao_Transfer_Function:
+    v_tr_full = v_TF[:n_MD, :]
+    Z_full = np.concatenate(
+        (v_tr_full[:,0:3],   # v_in
+         v_tr_full[:,3:6],   # v_out
+         X_rot_in,
+         Y_rot_out),
+        axis=1
+    )
 
-# Plot BGM density contour with cluster labels
-plt.figure(figsize=(8, 6))
-cf = plt.contourf(xx, yy, pdf_bgm, levels=25, cmap='viridis')
-plt.scatter(X_pca[:, 0], X_pca[:, 1], c=labels_bgm, s=8, cmap='tab10', linewidths=0)
-plt.title('BayesianGMM density and labels (PCA projection)')
-plt.xlabel('PC1')
-plt.ylabel('PC2')
-plt.colorbar(cf, label='density')
-plt.tight_layout()
-plt.savefig('bgm_contour_labels.png', dpi=300)
-plt.close()
+# Reduce dataset
+max_points = 10000
+idx = np.random.choice(Z_full.shape[0], max_points, replace=False)
+Z = Z_full[idx]
 
-# -------- 3D surface plot of BayesianGMM density (PCA grid) ----------
-from mpl_toolkits.mplot3d import Axes3D
+print("Training on joint dataset:", Z.shape)
 
-fig = plt.figure(figsize=(9, 7))
-ax = fig.add_subplot(111, projection='3d')
 
-# Use the previously computed grid (xx, yy) and Bayesian GMM pdf (pdf_bgm)
-# Plot a smooth surface; convert to float to avoid dtype issues
-Xsurf = xx.astype(float)
-Ysurf = yy.astype(float)
-Zsurf = pdf_bgm.astype(float)
-
-surf = ax.plot_surface(Xsurf, Ysurf, Zsurf, cmap='viridis', linewidth=0, antialiased=True, rcount=200, ccount=200)
-ax.set_title('BayesianGMM density (3D, PCA projection)')
-ax.set_xlabel('PC1')
-ax.set_ylabel('PC2')
-ax.set_zlabel('density')
-fig.colorbar(surf, ax=ax, shrink=0.6, aspect=10, pad=0.1)
-plt.tight_layout()
-plt.savefig('bgm_3d_surface.png', dpi=300)
-plt.close()
+# Training sections removed per user request. Only data extraction is retained.
 
 
 
+# --------------------------------------------------
+# Part A evaluation using prepared 10‑D dataset
+# --------------------------------------------------
+# Z contains the full joint MD dataset:
+# [v_in, v_out, omega_in, omega_out]
+# We fit a GMM directly to `X` and compare statistics between the MD
+# points and samples drawn from the mixture.
+
+def run_partA():
+    print("\n=== Running Part A on prepared dataset ===")
+    print(f"Dataset shape: {Z.shape}")
+
+    # compute accommodation coefficients from the MD dataset
+    md_ac = compute_ac_h2(Z)
+    # calculate and print gas temperature from velocity variance (slide formula)
+    mass = 2 * getattr(periodictable,'H').mass * 0.001 / av_num  # H2 mass in kg
+    # Calculate temperature from normalized velocities (for comparison)
+    v2mean = np.mean(np.sum(Z[:,0:3]**2,axis=1)) * (conv_v**2)
+    T_g = v2mean * mass / (4 * kB)
+    
+
+    # Calculate and print gas temperature from raw (un-normalized) velocities
+    # Use the original raw_tr loaded earlier (assumes raw_tr is available in scope)
+    try:
+        v2mean_raw = np.mean(np.sum(raw_tr[:,0:3]**2, axis=1)) * (conv_v**2)
+        T_g_raw = v2mean_raw * mass / (4 * kB)
+        print(f"Gas temperature (from <v^2>, raw): {T_g_raw:.3f} K")
+    except Exception as e:
+        print("Could not compute gas temperature from raw velocities:", e)
+
+    # Use raw_tr for temperature calculation
+    #v2mean_raw = np.mean(np.sum(raw_tr[:,0:3]**2, axis=1)) * (conv_v**2)
+    #T_g_raw = v2mean_raw * mass / (4 * kB)
+    #print(f"Gas temperature (from <v^2>, raw): {T_g_raw:.3f} K")
+
+    # option: compute alpha according to slide formula using energies
+    K_i = 0.5 * mass * v2mean
+    K_o = np.mean(0.5 * mass * np.sum(Z[:,3:6]**2,axis=1) * (conv_v**2))
+    # assume wall energy = 0 (ideal diffuse), so alpha = (K_i-K_o)/(K_i-0)
+    alpha_slide = (K_i - K_o) / K_i
+    print(f"Slide-style alpha_K (trans.): {alpha_slide:.4f}")
+ 
+    print("MD ACs", md_ac[:7])
+    if Z.shape[1] >= 10:
+        # rotational/mac_latent entries follow after the first 7
+        print("MD rotational/energy ACs", md_ac[7:])
 
 
 
+    Ks = range(1, 11)
+    bics = []
+    for k in Ks:
+        gm = GaussianMixture(n_components=k, covariance_type="full", random_state=42, n_init=5, max_iter=500, tol=1e-6)
+        gm.fit(Z)
+        bics.append(gm.bic(Z))
+        print("K:", k, "BIC:", bics[-1])
+    plt.figure()
+    plt.plot(list(Ks), bics, marker="o")
+    plt.xlabel("K (n_components)")
+    plt.ylabel("BIC (lower is better)")
+    plt.title("GMM Model Selection: BIC vs K")
+    plt.tight_layout()
+    plt.savefig("BIC_vs_K.png", dpi=300)
+    plt.close()
+    print("Saved: BIC_vs_K.png")
+    best_k = list(Ks)[int(np.argmin(bics))]
+    print("Best K by BIC:", best_k)
 
 
 
+    # fit a Gaussian mixture to the full MD joint data
+    gm6 = GaussianMixture(
+    n_components=best_k,
+    covariance_type='full',
+    random_state=42,
+    max_iter=500,
+    tol=1e-6,
+    n_init=5,
+    verbose=1
+    )
+    gm6.fit(Z)
+    print("Train avg log-likelihood (score):", gm6.score(Z))
+    print("BIC:", gm6.bic(Z))
+    print("AIC:", gm6.aic(Z))
 
+    print("Converged:", gm6.converged_)
+    print("Iterations used:", gm6.n_iter_) 
+    if hasattr(gm6, "lower_bounds_"):
+        plt.figure()
+        plt.plot(gm6.lower_bounds_, marker='o')
+        plt.xlabel("EM Iteration")
+        plt.ylabel("Log-Likelihood Lower Bound")
+        plt.title("EM Convergence of GMM (K=4)")
+        plt.tight_layout()
+        plt.savefig("EM_convergence_K6.png", dpi=300)
+        plt.close()
+        print("Saved: EM_convergence_K6.png") 
+    samples, _ = gm6.sample(Z.shape[0])
+    lb = gm6.lower_bounds_
+    delta_lb = np.diff(lb)
+
+    plt.figure()
+    
+    plt.semilogy(np.abs(delta_lb), marker='o')
+    plt.axhline(y=gm6.tol, linestyle='--')
+    plt.xlabel("EM Iteration")
+    plt.ylabel("Change in Log-Likelihood")
+    plt.title("EM Convergence (Δ Log-Likelihood)")
+    plt.tight_layout()
+    plt.savefig("EM_delta_convergence.png", dpi=300)
+    plt.close()
+ 
+    # plt.figure(figsize=(6,4))
+    # plt.plot(hist_data, label='GMM log-likelihood')
+    # plt.xlabel('Iteration')
+    # plt.ylabel('Log-likelihood')
+    # plt.title('GMM Training Convergence')
+    # plt.legend()
+    # plt.savefig('partA_gmm_convergence.png', dpi=300)
+    # plt.close()
+    # compute ACs for GM-generated samples
+    gm_ac = compute_ac_h2(samples)
+    print("GM ACs", gm_ac[:7])
+    if samples.shape[1] >= 10:
+        print("GM rotational/energy ACs", gm_ac[7:])
+    
+
+    # plot incoming & outgoing for MD before/after GM similar to slide
+    comps = ['vx','vy','vz']
+    fig, axes = plt.subplots(3, 2, figsize=(10,12))
+    for i, comp in enumerate(comps):
+        axes[i,0].hist(Z[:,i], bins=40, alpha=0.6, label='MD in')
+        axes[i,0].hist(samples[:,i], bins=40, alpha=0.4, label='GM in')
+        axes[i,0].set_title(f'{comp}_in')
+        axes[i,0].legend()
+
+        axes[i,1].hist(Z[:,i+3], bins=40, alpha=0.6, label='MD out')
+        axes[i,1].hist(samples[:,i+3], bins=40, alpha=0.4, label='GM out')
+        axes[i,1].set_title(f'{comp}_out')
+        axes[i,1].legend()
+    plt.tight_layout()
+    fname = 'partA_in_out_comparison.png'
+    plt.savefig(fname, dpi=300)
+    plt.close()
+    print(f"Saved: {fname}")
+    # rotational components (omega_out) if present
+    if Z.shape[1] >= 10:
+        omega_comps = ['omega1_out', 'omega2_out']
+        fig, axes = plt.subplots(2, 2, figsize=(10,8))
+        for i, comp in enumerate(omega_comps):
+            # MD vs GM omega_in
+            axes[i,0].hist(Z[:,i+6], bins=40, alpha=0.6, label='MD in')
+            axes[i,0].hist(samples[:,i+6], bins=40, alpha=0.4, label='GM in')
+            axes[i,0].set_title(f'{comp.replace("_out","_in")}')
+            axes[i,0].legend()
+            # MD vs GM omega_out
+            axes[i,1].hist(Z[:,i+8], bins=40, alpha=0.6, label='MD out')
+            axes[i,1].hist(samples[:,i+8], bins=40, alpha=0.4, label='GM out')
+            axes[i,1].set_title(f'{comp}_out')
+            axes[i,1].legend()
+        plt.tight_layout()
+        fname = 'partA_omega_in_out_comparison.png'
+        plt.savefig(fname, dpi=300)
+        plt.close()
+        print(f"Saved: {fname}")
+
+    # Cluster (scatter/density) plot: v_in vs v_out for each velocity component (MD only)
+    for i, comp in enumerate(['vx', 'vy', 'vz']):
+        plt.figure(figsize=(5,5))
+        plt.hexbin(Z[:,i], Z[:,i+3], gridsize=60, cmap='viridis', bins='log')
+        plt.plot([-1,1], [-1,1], 'r--', lw=2, label='Specular (y=x)')
+        plt.xlabel(f'{comp}_in')
+        plt.ylabel(f'{comp}_out')
+        plt.title(f'{comp}_in vs {comp}_out (MD)')
+        plt.legend()
+        plt.axis('equal')
+        plt.tight_layout()
+        fname = f'partA_{comp}_in_vs_out.png'
+        plt.savefig(fname, dpi=300)
+        plt.close()
+        print(f"Saved: {fname}")
+
+# --------------------------------------------------
+# Full accommodation coefficient comparison (H2)
+# --------------------------------------------------
+
+    md_ac = np.array(md_ac)
+    gm_ac = np.array(gm_ac)
+
+    coeff_labels = [
+        'MAC_x',
+        'MAC_y',
+        'MAC_z',
+        'EAC_x',
+        'EAC_y',
+        'EAC_z',
+        'EAC_tr (vel)',
+        'EAC_tr (energy)',
+        'EAC_rot (vel)',
+        'EAC_rot (energy)',
+        'EAC_total (energy)'
+    ]
+
+    n_coeff = len(md_ac)
+    x = np.arange(n_coeff)
+    width = 0.35
+
+    plt.figure(figsize=(14,6))
+
+    plt.bar(x - width/2, md_ac, width, label='MD')
+    plt.bar(x + width/2, gm_ac, width, label='GM')
+
+    plt.xticks(x, coeff_labels, rotation=45, ha='right')
+    plt.ylabel('Accommodation Coefficient')
+    plt.title('H2 Accommodation Coefficients: MD vs Gaussian Mixture')
+    plt.ylim(0, 1.2)
+    plt.legend()
+
+    plt.tight_layout()
+    plt.savefig('partA_all_AC_comparison.png', dpi=300)
+    plt.close()
+
+    print("Saved: partA_all_AC_comparison.png")
+    return md_ac, gm_ac, gm6
+if __name__ == '__main__':
+
+    md_ac, gm_ac, gm6 = run_partA()
+
+    # ---- Combined Cluster Visualization (vx, vy, vz in one figure) ----
+    labels = gm6.predict(Z)
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+
+    components = ['vx', 'vy', 'vz']
+
+    for i, comp in enumerate(components):
+        axes[i].scatter(
+            Z[:, i],        # v_in
+            Z[:, i+3],      # v_out
+            c=labels,
+            cmap='tab10',
+            s=8,
+            alpha=0.6
+        )
+
+        axes[i].plot([-1,1], [-1,1], 'k--', lw=2)
+        axes[i].set_xlabel(f'{comp}_in')
+        axes[i].set_ylabel(f'{comp}_out')
+        axes[i].set_title(f'{comp}_in vs {comp}_out')
+        axes[i].axis('equal')
+
+    plt.tight_layout()
+    plt.savefig("clusters_all_velocity_components.png", dpi=300)
+    plt.close()
+
+    print("Saved: clusters_all_velocity_components.png")
 
